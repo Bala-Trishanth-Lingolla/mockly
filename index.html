@@ -286,7 +286,19 @@ body{
  .creator-buttons .btn{min-width:115px;font-size:13px}
 }
 @media print{.creator-screen,#cardImportArea{display:none!important}}
-@media print{#cloudSubmissionArea{display:none!important}}</style>
+@media print{#cloudSubmissionArea{display:none!important}}
+/* Examination restrictions are scoped to the active test, not creator/result screens. */
+#testScreen.active{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.exam-rules{margin:15px 0 12px;padding:12px 15px;border:2px solid #171717;border-radius:12px;background:#fff1bd;font-size:13px;line-height:1.45}
+.exam-rules strong{display:block;margin-bottom:3px;font-weight:900}
+.exam-monitor{display:flex;align-items:flex-start;gap:10px;margin:10px 0 13px;padding:10px 13px;border:2px solid #171717;border-radius:12px;background:#b9f1e9;font-weight:800;font-size:13px;line-height:1.4}
+.exam-monitor.warning{background:#ffe88b}
+.exam-monitor.final{background:#ffd0d8}
+.exam-monitor .exam-count{flex-shrink:0;border:1.5px solid #171717;padding:3px 7px;border-radius:7px;background:#fff;font-weight:950;white-space:nowrap}
+#examResultNote{margin-top:12px}
+@media(max-width:480px){.exam-monitor{flex-wrap:wrap;gap:6px}}
+@media print{.exam-rules,.exam-monitor{display:none!important}}
+</style>
 </head>
 <body>
 <div class="shell">
@@ -306,6 +318,7 @@ body{
       <div id="sharedQuizNotice" class="shared-notice hidden"><strong id="sharedNoticeTitle">You've received a shared quiz!</strong><div class="hint" id="sharedNoticeDetails"></div></div>
       <div id="participantField" class="field hidden"><label for="participantName">Your name <span aria-hidden="true">*</span></label><input class="input" id="participantName" type="text" maxlength="80" autocomplete="name" placeholder="Enter your full name" required><div class="hint" id="participantPrivacy"></div></div>
       <div class="hint" id="questionCount">No questions loaded yet.</div><div class="error" id="setupError" role="alert"></div>
+      <div class="exam-rules"><strong>Exam rules</strong> Stay on this test page. Copy, cut, paste and right-click are restricted during the test. Leaving, switching apps or reloading counts as a violation; the third violation submits your answers automatically. The timer keeps running while you are away.</div>
       <button class="btn primary full" id="startBtn" disabled>Start mock test →</button>
 
       <div id="shareCreatorPanel" class="share-creator">
@@ -392,6 +405,7 @@ body{
   </section>
   <section id="testScreen" class="screen">
     <div class="test-head"><div><div class="eyebrow">Mock test in progress</div><div class="test-title" id="testName">Practice Mock Test</div></div><div class="timer" id="timer">30:00</div></div>
+    <div class="exam-monitor" id="examMonitor" role="status" aria-live="polite"><span class="exam-count" id="examCount">0 / 3</span><span id="examStatus">Stay on this page. Three departures will submit your test.</span></div>
     <div class="progress"><div id="progressFill"></div></div>
     <div class="test-layout">
       <main class="panel question-card"><div class="q-meta" id="questionMeta">QUESTION 1 OF 10</div><div class="question" id="questionText"></div><div class="options" id="options"></div>
@@ -403,7 +417,7 @@ body{
 
   <section id="resultScreen" class="screen">
     <div class="panel">
-      <div class="result-hero"><div class="eyebrow">Test completed</div><h1 id="resultTitle">Your results</h1><p id="resultParticipant" class="hidden"></p><div class="score" id="score">0%</div><p id="resultMessage">Keep practising.</p></div>
+      <div class="result-hero"><div class="eyebrow">Test completed</div><h1 id="resultTitle">Your results</h1><p id="resultParticipant" class="hidden"></p><div class="score" id="score">0%</div><p id="resultMessage">Keep practising.</p><p class="hint hidden" id="examResultNote"></p></div>
       <div class="stats">
         <div class="stat"><strong id="correctStat" class="correct">0</strong><span>Correct</span></div>
         <div class="stat"><strong id="wrongStat" class="incorrect">0</strong><span>Incorrect</span></div>
@@ -1310,10 +1324,10 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
     if(enabled){if(!$('creatorPhone').value&&localProfile?.phone)$('creatorPhone').value='+'+localProfile.phone;$('creatorPhone').focus();}
   });
   ['creatorPhone','duration','titleInput'].forEach(id=>$(id).addEventListener('input',invalidateQuizLink));
-  $('participantName').addEventListener('input',()=>$('setupError').textContent='');
+  $('participantName').addEventListener('input',()=>{$('setupError').textContent='';if(maskedSession?.phase==='ready'){maskedSession.name=$('participantName').value;saveMaskedSession();}});
   $('participantName').addEventListener('keydown',e=>{if(e.key==='Enter'&&!$('startBtn').disabled)startTest();});
 
-  let questions = [], answers = [], current = 0, remaining = 0, durationSeconds = 0, timerId = null, startedAt = 0, finished = false, testTitle = '';
+  let questions = [], attemptQuestions = [], attemptOrder = [], answers = [], current = 0, remaining = 0, durationSeconds = 0, timerId = null, startedAt = 0, finished = false, testTitle = '';
 
   const sample = [
     {question:"Which data structure follows the LIFO principle?",options:["Queue","Stack","Linked List","Tree"],correct:"Stack",explanation:"A stack follows Last In, First Out (LIFO): the last item added is the first one removed."},
@@ -1350,7 +1364,118 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
   ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('drag')}));
   drop.addEventListener('drop',e=>readFile(e.dataTransfer.files[0]));
 
+  // Keep the canonical bank immutable; only the per-attempt view is shuffled.
+  const indexOrder=n=>Array.from({length:n},(_,i)=>i);
+  function randomBelow(n){
+    // Rejection sampling avoids modulo bias when choosing a Fisher–Yates index.
+    const max=0x100000000,limit=max-max%n,buf=new Uint32Array(1);
+    do{crypto.getRandomValues(buf);}while(buf[0]>=limit);
+    return buf[0]%n;
+  }
+  function shuffledIndices(n){
+    const order=indexOrder(n);
+    for(let i=n-1;i>0;i--){const j=randomBelow(i+1);[order[i],order[j]]=[order[j],order[i]];}
+    return order;
+  }
+  function hasOptionReference(q){
+    // Positional answers and explanations can change meaning if letters/order change.
+    const text=[q.question,...q.options,q.explanation].join('\n');
+    return q.options.some((option,i)=>i<26&&new RegExp('^\\s*'+String.fromCharCode(65+i)+'[.)\\]:]\\s+','i').test(option))||
+      /\b(?:all|none|any|both|neither)\s+(?:of\s+)?(?:the\s+)?(?:above|below|preceding|following)\b/i.test(text)||
+      /\b(?:above|below|preceding|following)\s+(?:options?|choices?|answers?)\b/i.test(text)||
+      /\b(?:options?|choices?|answers?)\s*(?:\(\s*[a-z]\s*\)|[a-d](?=\b)|[1-9](?=\b))/i.test(text)||
+      /\b(?:both|either|neither)\s*\(?[a-d]\)?\s*(?:and|or|nor|&)\s*\(?[a-d]\)?\b/i.test(text)||
+      /(?:^|\n)\s*\(?[a-d]\)?\s*(?:and|or|nor|&|,|\+)\s*\(?[a-d]\)?(?:\s*(?:only|and\s+\(?[a-d]\)?|,\s*\(?[a-d]\)?))*\s*\.?\s*(?=\n|$)/i.test(text)||
+      /(?:^|\n)\s*\(?[a-d]\)?\s+only\s*\.?\s*(?=\n|$)/i.test(text)||
+      /\b(?:first|second|third|fourth|last|previous|next)\s+(?:option|choice|answer)\b|\b(?:option|choice|answer)\s+(?:one|two|three|four|first|second|third|fourth|last)\b/i.test(text);
+  }
+  function hasQuestionReference(q){
+    // A standalone question numbered in the uploaded JSON is not a dependency.
+    const prompt=q.question.replace(/^\s*(?:question|q)\s*\d+\s*[:.)-]\s*/i,'');
+    const text=[prompt,...q.options,q.explanation].join('\n');
+    return /\b(?:previous|preceding|next|following|above|earlier|last)\s+questions?\b|\bquestions?\s*(?:no\.?\s*|number\s*|#\s*)?\d+\b|\b(?:refer\s+to|based\s+on|answer\s+to)\s+Q\s*\d+\b/i.test(text);
+  }
+  function makeAttemptOrder(){
+    const questionOrder=questions.some(hasQuestionReference)?indexOrder(questions.length):shuffledIndices(questions.length);
+    return questionOrder.map(question=>({question,options:hasOptionReference(questions[question])?indexOrder(questions[question].options.length):shuffledIndices(questions[question].options.length)}));
+  }
+  function originalAttemptOrder(){
+    return questions.map((q,question)=>({question,options:indexOrder(q.options.length)}));
+  }
+  function isPermutation(order,n){
+    return Array.isArray(order)&&order.length===n&&new Set(order).size===n&&order.every(i=>Number.isInteger(i)&&i>=0&&i<n);
+  }
+  function applyAttemptOrder(order){
+    if(!Array.isArray(order)||!isPermutation(order.map(item=>item?.question),questions.length))throw Error('Invalid saved question sequence');
+    const arranged=order.map(item=>{
+      const q=questions[item.question];
+      if(!isPermutation(item.options,q.options.length))throw Error('Invalid saved option sequence');
+      return {...q,options:item.options.map(i=>q.options[i])};
+    });
+    attemptOrder=order;
+    attemptQuestions=arranged;
+  }
+  // Page Visibility detects actual departures without treating ordinary blur
+  // (e.g. an address-bar click or a permission prompt) as a violation.
+  const EXAM_LIMIT=3;
+  let examGuardActive=false,violations=0,awayRecorded=false;
+  function examActive(){return examGuardActive&&!finished;}
+  function syncRemaining(){remaining=Math.max(0,Math.min(durationSeconds,durationSeconds-Math.floor((Date.now()-startedAt)/1000)));}
+  function updateExamStatus(message){
+    $('examCount').textContent=violations+' / '+EXAM_LIMIT;
+    $('examMonitor').classList.toggle('warning',violations===1);
+    $('examMonitor').classList.toggle('final',violations>=2);
+    $('examStatus').textContent=message||(violations===0?'Stay on this page. Three departures will submit your test.':violations===1?'Warning: you left the test page. Two chances remaining.':'Final warning: one more departure will submit your test.');
+  }
+  function warnBeforeExit(event){
+    if(!examActive())return;
+    // Browsers control this prompt. Do not count it until navigation actually happens.
+    event.preventDefault();event.returnValue=true;
+  }
+  function enableExamGuard(){
+    if(!examGuardActive){examGuardActive=true;window.addEventListener('beforeunload',warnBeforeExit);}
+    updateExamStatus();
+  }
+  function disableExamGuard(){
+    if(examGuardActive){examGuardActive=false;window.removeEventListener('beforeunload',warnBeforeExit);}
+  }
+  function recordDeparture(){
+    if(!examActive()||awayRecorded)return;
+    awayRecorded=true;violations=Math.min(EXAM_LIMIT,violations+1);
+    syncRemaining();updateTimer();
+    if(violations>=EXAM_LIMIT){finishTest(false,Date.now(),'violation');return;}
+    if(remaining<=0){finishTest(true);return;}
+    snapshotAttempt('active');updateExamStatus();
+  }
+  function returnToExam(){
+    if(!examActive())return;
+    awayRecorded=false;syncRemaining();updateTimer();
+    if(remaining<=0){finishTest(true);return;}
+    snapshotAttempt('active');updateExamStatus();
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='hidden')recordDeparture();
+    else if(document.visibilityState==='visible')returnToExam();
+  });
+  // A visibility change and pagehide for the same departure count only once.
+  window.addEventListener('pagehide',recordDeparture);
+  window.addEventListener('pageshow',event=>{
+    if(event.persisted&&document.visibilityState!=='hidden')returnToExam();
+  });
+  function restrictExamAction(event){
+    if(!examActive())return;
+    event.preventDefault();
+    if(event.type==='selectstart'||event.type==='dragstart')return;
+    updateExamStatus('Copy, cut, paste and context menus are disabled during the test. '+(violations===0?'Stay on this page.':(EXAM_LIMIT-violations)+' chance(s) remaining.'));
+  }
+  for(const name of ['copy','cut','paste','contextmenu','dragstart','selectstart'])document.addEventListener(name,restrictExamAction,true);
+  document.addEventListener('keydown',event=>{
+    if(!examActive())return;
+    const key=String(event.key||'').toLowerCase();
+    if(((event.ctrlKey||event.metaKey)&&['c','x','v','a','insert'].includes(key))||(event.shiftKey&&['insert','delete','f10'].includes(key))||key==='contextmenu')restrictExamAction(event);
+  },true);
   function startTest(){
+    if(examActive())return;
     const mins=Number($('duration').value);
     if(!questions.length){$('setupError').textContent='Please upload a valid question bank first.';return;}
     if(!Number.isInteger(mins)||mins<1||mins>600){$('setupError').textContent='Enter a whole number of minutes between 1 and 600.';return;}
@@ -1359,19 +1484,93 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
       if(!participantName){$('setupError').textContent='Enter your name before starting the mock test.';$('participantName').focus();return;}
     }else participantName='';
     $('setupError').textContent='';
-    attemptId=makeId();durationSeconds=mins*60;remaining=durationSeconds;answers=Array(questions.length).fill(null);current=0;finished=false;startedAt=Date.now();testTitle=$('titleInput').value.trim()||'Mock Test';
-    $('testName').textContent=participantName?testTitle+' · '+participantName:testTitle;showScreen('testScreen');renderQuestion();renderPalette();updateTimer();clearInterval(timerId);timerId=setInterval(()=>{remaining=Math.max(0,durationSeconds-Math.floor((Date.now()-startedAt)/1000));updateTimer();if(remaining<=0)finishTest(true);},1000);
+    applyAttemptOrder(makeAttemptOrder());
+    violations=0;awayRecorded=false;
+    attemptId=makeId();durationSeconds=mins*60;remaining=durationSeconds;answers=Array(attemptQuestions.length).fill(null);current=0;finished=false;startedAt=Date.now();testTitle=$('titleInput').value.trim()||'Mock Test';
+    snapshotAttempt('active');openActiveTest();
+  }
+  // A clean per-tab route hides the encoded quiz after successful decoding.
+  // This is visual masking only; the quiz remains readable in browser storage.
+  let maskedSession=null;
+  const maskedPrefix='mockly.maskedAttempt.v1:';
+  function saveMaskedSession(){
+    if(!maskedSession)return false;
+    try{sessionStorage.setItem(maskedPrefix+maskedSession.id,JSON.stringify(maskedSession));return true;}catch(e){return false;}
+  }
+  function maskQuiz(token){
+    maskedSession={id:makeId(),token,phase:'ready',name:''};
+    if(!saveMaskedSession()){maskedSession=null;return false;}
+    try{
+      const clean=new URL(location.href);clean.hash='attempt';
+      history.replaceState({...history.state,mocklyAttempt:maskedSession.id},'',clean.href);
+      return true;
+    }catch(e){discardMaskedSession();return false;}
+  }
+  function restoreMaskedSession(){
+    try{
+      const id=history.state?.mocklyAttempt;
+      if(!isId(id))return null;
+      const item=JSON.parse(sessionStorage.getItem(maskedPrefix+id)||'null');
+      if(item?.id===id&&typeof item.token==='string'&&['ready','active','completed'].includes(item.phase))return item;
+    }catch(e){}
+    return null;
+  }
+  function discardMaskedSession(){
+    if(maskedSession){try{sessionStorage.removeItem(maskedPrefix+maskedSession.id);}catch(e){}}
+    maskedSession=null;
+  }
+  function snapshotAttempt(phase,completedAt,completionReason){
+    if(!maskedSession)return;
+    Object.assign(maskedSession,{phase,name:participantName,attemptId,order:attemptOrder,answers:[...answers],current,startedAt,durationSeconds,remaining,testTitle,violations,awayRecorded});
+    if(phase==='completed'){maskedSession.completedAt=completedAt;maskedSession.completionReason=completionReason;}
+    saveMaskedSession();
+  }
+  function openActiveTest(){
+    $('testName').textContent=participantName?testTitle+' · '+participantName:testTitle;
+    showScreen('testScreen');enableExamGuard();renderQuestion();renderPalette();updateTimer();
+    clearInterval(timerId);
+    if(violations>=EXAM_LIMIT){finishTest(false,Date.now(),'violation');return;}
+    if(remaining<=0){finishTest(true);return;}
+    timerId=setInterval(()=>{syncRemaining();updateTimer();if(remaining<=0)finishTest(true);},1000);
+  }
+  function resumeMaskedAttempt(){
+    const m=maskedSession;
+    if(!m)return;
+    $('participantName').value=typeof m.name==='string'?m.name:'';
+    if(m.phase==='ready')return;
+    // An existing session from before shuffling was deployed used the original order.
+    // Do not reorder already-answered questions in older saved sessions.
+    applyAttemptOrder(m.order===undefined?originalAttemptOrder():m.order);
+    if(!isId(m.attemptId)||!m.name?.trim()||!Array.isArray(m.answers)||m.answers.length!==attemptQuestions.length||!m.answers.every((a,i)=>a===null||attemptQuestions[i].options.includes(a))||
+      !Number.isInteger(m.current)||m.current<0||m.current>=attemptQuestions.length||!Number.isSafeInteger(m.startedAt)||m.startedAt<=0||m.durationSeconds!==Number($('duration').value)*60||
+      (m.phase==='completed'&&(!Number.isSafeInteger(m.completedAt)||!Number.isInteger(m.remaining)||m.remaining<0||m.remaining>m.durationSeconds)))throw Error('Invalid saved attempt');
+    participantName=m.name;attemptId=m.attemptId;answers=m.answers.slice();current=m.current;startedAt=m.startedAt;durationSeconds=m.durationSeconds;
+    testTitle=$('titleInput').value.trim()||'Mock Test';finished=false;
+    remaining=m.phase==='completed'?m.remaining:Math.max(0,Math.min(durationSeconds,durationSeconds-Math.floor((Date.now()-startedAt)/1000)));
+    const hadMonitoring=Number.isInteger(m.violations)&&m.violations>=0;
+    violations=hadMonitoring?Math.min(EXAM_LIMIT,m.violations):0;
+    if(m.phase==='completed'){
+      awayRecorded=false;finishTest(remaining===0,m.completedAt,m.completionReason);
+    }else{
+      // A reload is a departure even if its pagehide was not delivered. Do not
+      // count it again if the previous document already saved the departure.
+      // Existing sessions created before monitoring was installed start at zero.
+      if(hadMonitoring&&!m.awayRecorded)violations=Math.min(EXAM_LIMIT,violations+1);
+      awayRecorded=document.visibilityState==='hidden';
+      openActiveTest();
+    }
   }
   function updateTimer(){const m=Math.floor(Math.max(0,remaining)/60),s=Math.max(0,remaining)%60;$('timer').textContent=`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;$('timer').classList.toggle('warning',remaining<=300);}
   function renderQuestion(){
-    const q=questions[current];$('questionMeta').textContent=`QUESTION ${current+1} OF ${questions.length}`;$('questionText').textContent=q.question;
+    const q=attemptQuestions[current];$('questionMeta').textContent=`QUESTION ${current+1} OF ${attemptQuestions.length}`;$('questionText').textContent=q.question;
     $('options').innerHTML='';
     q.options.forEach((opt,i)=>{const b=document.createElement('button');b.className='option'+(answers[current]===opt?' selected':'');b.type='button';const letter=document.createElement('span');letter.className='letter';letter.textContent=String.fromCharCode(65+i);const txt=document.createElement('span');txt.textContent=opt;b.append(letter,txt);b.addEventListener('click',()=>{answers[current]=opt;renderQuestion();renderPalette();});$('options').append(b);});
-    $('prevBtn').disabled=current===0;$('nextBtn').textContent=current===questions.length-1?'Review answers →':'Next →';
-    $('progressFill').style.width=`${(answers.filter(a=>a!==null).length/questions.length)*100}%`;
+    $('prevBtn').disabled=current===0;$('nextBtn').textContent=current===attemptQuestions.length-1?'Review answers →':'Next →';
+    $('progressFill').style.width=`${(answers.filter(a=>a!==null).length/attemptQuestions.length)*100}%`;
     [...$('palette').children].forEach((b,i)=>{b.classList.toggle('current',i===current);b.classList.toggle('answered',answers[i]!==null);});
+    if(maskedSession?.phase==='active')snapshotAttempt('active');
   }
-  function renderPalette(){$('palette').innerHTML='';questions.forEach((_,i)=>{const b=document.createElement('button');b.type='button';b.className='qnum'+(answers[i]!==null?' answered':'')+(i===current?' current':'');b.textContent=i+1;b.setAttribute('aria-label',`Go to question ${i+1}`);b.addEventListener('click',()=>{current=i;renderQuestion();});$('palette').append(b);});}
+  function renderPalette(){$('palette').innerHTML='';attemptQuestions.forEach((_,i)=>{const b=document.createElement('button');b.type='button';b.className='qnum'+(answers[i]!==null?' answered':'')+(i===current?' current':'');b.textContent=i+1;b.setAttribute('aria-label',`Go to question ${i+1}`);b.addEventListener('click',()=>{current=i;renderQuestion();});$('palette').append(b);});}
   $('startBtn').addEventListener('click',async()=>{
     // A creator starting a collection-enabled test directly must go through
     // the tracked shared quiz, so it has a mock ID and asks for a participant name.
@@ -1385,22 +1584,28 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
   });
   $('prevBtn').addEventListener('click',()=>{if(current>0){current--;renderQuestion();}});
   $('clearBtn').addEventListener('click',()=>{answers[current]=null;renderQuestion();renderPalette();});
-  $('nextBtn').addEventListener('click',()=>{if(current<questions.length-1){current++;renderQuestion();}else{$('submitBtn').focus();}});
+  $('nextBtn').addEventListener('click',()=>{if(current<attemptQuestions.length-1){current++;renderQuestion();}else{$('submitBtn').focus();}});
   $('submitBtn').addEventListener('click',()=>{const unanswered=answers.filter(a=>a===null).length;const msg=unanswered?`You have ${unanswered} unanswered question${unanswered===1?'':'s'}. Submit anyway?`:'Submit your test and view your results?';if(confirm(msg))finishTest(false);});
-  function finishTest(auto){
-    if(finished)return;finished=true;clearInterval(timerId);
-    const correct=questions.filter((q,i)=>answers[i]===q.correct).length,wrong=answers.filter((a,i)=>a!==null&&a!==questions[i].correct).length,unanswered=questions.length-correct-wrong;
-    const pct=Math.round(correct/questions.length*100),accuracy=correct+wrong?Math.round(correct/(correct+wrong)*100):0,elapsed=Math.min(durationSeconds,Math.max(0,durationSeconds-remaining));
-    $('resultTitle').textContent=testTitle;$('score').textContent=`${pct}%`;$('resultMessage').textContent=auto?'Time is up. Here is your performance.':pct>=80?'Excellent work — you have a strong grasp of this topic.':pct>=50?'Good effort. Review the explanations to improve further.':'Keep practising. Every attempt is progress.';
-    $('correctStat').textContent=correct;$('wrongStat').textContent=wrong;$('unansweredStat').textContent=unanswered;$('accuracyStat').textContent=`${accuracy}%`;$('timeTaken').textContent=formatTime(elapsed);$('totalStat').textContent=questions.length;$('attemptedStat').textContent=correct+wrong;$('fractionStat').textContent=correct+'/'+questions.length;
+  function finishTest(auto,completedAt=Date.now(),completionReason=auto?'timeout':'manual'){
+    if(finished)return;
+    if(examActive())syncRemaining();
+    finished=true;clearInterval(timerId);disableExamGuard();
+    // Persist the same attempt ID, completion timestamp and reason across a refresh.
+    snapshotAttempt('completed',completedAt,completionReason);
+    const correct=attemptQuestions.filter((q,i)=>answers[i]===q.correct).length,wrong=answers.filter((a,i)=>a!==null&&a!==attemptQuestions[i].correct).length,unanswered=attemptQuestions.length-correct-wrong;
+    const pct=Math.round(correct/attemptQuestions.length*100),accuracy=correct+wrong?Math.round(correct/(correct+wrong)*100):0,elapsed=Math.min(durationSeconds,Math.max(0,durationSeconds-remaining));
+    $('resultTitle').textContent=testTitle;$('score').textContent=`${pct}%`;$('resultMessage').textContent=completionReason==='violation'?'Automatically submitted after 3 exam departures. Your selected answers have been scored.':auto?'Time is up. Here is your performance.':pct>=80?'Excellent work — you have a strong grasp of this topic.':pct>=50?'Good effort. Review the explanations to improve further.':'Keep practising. Every attempt is progress.';
+    $('correctStat').textContent=correct;$('wrongStat').textContent=wrong;$('unansweredStat').textContent=unanswered;$('accuracyStat').textContent=`${accuracy}%`;$('timeTaken').textContent=formatTime(elapsed);$('totalStat').textContent=attemptQuestions.length;$('attemptedStat').textContent=correct+wrong;$('fractionStat').textContent=correct+'/'+attemptQuestions.length;
+    $('examResultNote').textContent='Exam departures recorded: '+violations+' / '+EXAM_LIMIT+'.';
+    $('examResultNote').classList.toggle('hidden',violations===0);
     $('resultParticipant').textContent=participantName;$('resultParticipant').classList.toggle('hidden',!participantName);
     $('cloudSubmissionArea').classList.add('hidden');$('resultDelivery').classList.add('hidden');$('attemptAutoSaveArea').classList.add('hidden');$('attemptAutoSaveStatus').textContent='';$('attemptDashboardBtn').classList.add('hidden');submittedResult=null;
     if(sharedQuiz && participantName && sharedCollectResults){
-      const data={v:sharedIdentity?2:1,name:participantName,title:testTitle,total:questions.length,correct,wrong,at:Date.now(),...(sharedIdentity?{...sharedIdentity,attemptId,elapsed}: {}),...(sharedCloud?{cloud:true}:{})};
+      const data={v:sharedIdentity?2:1,name:participantName,title:testTitle,total:attemptQuestions.length,correct,wrong,at:completedAt,...(sharedIdentity?{...sharedIdentity,attemptId,elapsed}: {}),...(sharedCloud?{cloud:true}:{})};
       if(sharedCloud)prepareCloudResult(data);else prepareResultDelivery(data);
     }
     $('reviewList').innerHTML='';
-    questions.forEach((q,i)=>{
+    attemptQuestions.forEach((q,i)=>{
       const ok=answers[i]===q.correct, chosen=answers[i]===null?'Not answered':answers[i];
       const item=document.createElement('article');item.className='review-item';
       const h=document.createElement('h3');h.textContent=`${i+1}. ${q.question}`;
@@ -1414,7 +1619,7 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
   }
   function formatTime(sec){return `${String(Math.floor(sec/60)).padStart(2,'0')}:${String(sec%60).padStart(2,'0')}`;}
   $('exportPdfBtn').addEventListener('click',()=>{window.print();});
-  $('retryBtn').addEventListener('click',()=>{clearInterval(timerId);if(sharedQuiz&&!sharedCollectResults){location.href=appHome.href;return;}showScreen('setupScreen');});
+  $('retryBtn').addEventListener('click',()=>{clearInterval(timerId);if(sharedQuiz&&!sharedCollectResults){discardMaskedSession();location.href=appHome.href;return;}if(maskedSession){const {id,token}=maskedSession;maskedSession={id,token,phase:'ready',name:$('participantName').value};saveMaskedSession();}showScreen('setupScreen');});
 
   function toBase64Url(bytes){
     let binary='';for(let i=0;i<bytes.length;i++)binary+=String.fromCharCode(bytes[i]);
@@ -1499,7 +1704,10 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
   }
   async function loadSharedQuizFromLink(){
     const match=window.location.hash.match(/(?:^#|&)quiz=([^&]+)/);
-    if(!match)return;
+    const cleanRoute=location.hash==='#attempt';
+    if(!match&&!cleanRoute)return;
+    if(cleanRoute)maskedSession=restoreMaskedSession();
+    const token=match?.[1]||maskedSession?.token;
     sharedQuiz=true;showScreen('setupScreen');
     $('startBtn').disabled=true;
     $('shareCreatorPanel').classList.add('hidden');
@@ -1507,7 +1715,8 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
     $('duration').readOnly=true;
     $('titleInput').readOnly=true;
     try{
-      const payload=await decodeQuizPayload(match[1]);
+      if(!token)throw Error('This tab does not contain the original quiz. Reopen the link shared by the creator.');
+      const payload=await decodeQuizPayload(token);
       if(!payload||![1,2].includes(payload.v)||!Array.isArray(payload.questions))throw new Error('Invalid link');
       if(payload.v===2){
         if(!isId(payload.mockId)||!isId(payload.creatorId))throw Error('Invalid mock identity');
@@ -1534,7 +1743,9 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
       $('startBtn').textContent='Start shared mock test →';
       $('fileName').textContent=`✓ Shared quiz loaded — ${questions.length} questions`;
       $('setupError').textContent='';
-    }catch(e){$('setupError').textContent='Could not open this shared quiz link. It may be incomplete or corrupted.';$('startBtn').disabled=true;}
+      if(cleanRoute)resumeMaskedAttempt();
+      else if(!maskQuiz(token))$('setupError').textContent='URL masking is unavailable in this browser. The original link is retained so the quiz can be reopened.';
+    }catch(e){$('setupError').textContent=cleanRoute?'Unable to restore this attempt. Reopen the original quiz link shared by the creator.':'Could not open this shared quiz link. It may be incomplete or corrupted.';$('startBtn').disabled=true;}
   }
   $('generateLinkBtn').addEventListener('click',generateShareLink);
   $('copyLinkBtn').addEventListener('click',copyShareLink);
@@ -1631,7 +1842,7 @@ root.MocklyCloud={session,signIn,signOut,resetPassword,creator,publishMock,submi
   function button(id,fn){
     $(id).addEventListener('click',async()=>{const b=$(id);if(b.disabled)return;b.disabled=true;try{await fn();}catch(e){console.error(e);alert(e.message||'Something went wrong.');}finally{b.disabled=false;}});
   }
-  function goHome(){if(sharedQuiz||resultRoute||location.hash.startsWith('#result=')){location.href=appHome.href;return;}if(location.hash==='#dashboard')history.replaceState(null,'',appHome.href);showScreen('setupScreen');}
+  function goHome(){if(sharedQuiz||resultRoute||location.hash.startsWith('#result=')){discardMaskedSession();location.href=appHome.href;return;}if(location.hash==='#dashboard')history.replaceState(null,'',appHome.href);showScreen('setupScreen');}
   $('navHome').addEventListener('click',goHome);$('newMockBtn').addEventListener('click',goHome);
   async function showProfile(message=''){
     showScreen('profileScreen');status('profileStatus',message||'Loading profile…');readCloudAccount();
